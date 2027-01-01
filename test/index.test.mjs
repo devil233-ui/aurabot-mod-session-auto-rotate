@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import mod from '../index.mjs'
-import { inspectSessionUsage } from '../lib/session-inspect.mjs'
+import { extractPendingTodos, formatPendingTodos, inspectSessionUsage } from '../lib/session-inspect.mjs'
 
 function writeMultiFrameSession(root, workspaceDir, sessionId, frameEventLists, tailBytes = 0) {
   const dir = join(root, workspaceDir, sessionId)
@@ -339,6 +339,191 @@ test('archived sessions in workspaceRegistry are skipped during scan and rotatio
     const res = await h.instance.scanAndRotate({ dryRun: false, manual: true, now })
     assert.deepEqual(res.rows.map((r) => r.sessionId), ['s-active'])
     assert.deepEqual(h.resetCalls, ['group:100'])
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('extractPendingTodos uses last-write-wins and omits completed items', () => {
+  const events = [
+    {
+      type: 'todo/write',
+      data: {
+        todos: [
+          { content: '旧步骤', status: 'in_progress' },
+          { content: '已完成旧步骤', status: 'completed' },
+        ],
+      },
+    },
+    {
+      type: 'todo/write',
+      data: {
+        todos: [
+          { content: '第一步', status: 'completed' },
+          { content: '第二步', status: 'in_progress' },
+          { content: '第三步', status: 'pending' },
+          { content: '   ', status: 'pending' },
+        ],
+      },
+    },
+  ]
+  const pending = extractPendingTodos(events)
+  assert.deepEqual(pending, [
+    { content: '第二步', status: 'in_progress' },
+    { content: '第三步', status: 'pending' },
+  ])
+  assert.equal(formatPendingTodos(pending), '- [进行中] 第二步\n- [待处理] 第三步')
+  assert.deepEqual(
+    extractPendingTodos([{ type: 'todo/write', data: { todos: [{ content: '搞定', status: 'completed' }] } }]),
+    [],
+  )
+})
+
+test('workroom rotation appends pending todo_write items into handoff summary with message id', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sar-wr-todo-'))
+  const origFetch = globalThis.fetch
+  try {
+    const oldSid = 'session-wr-old'
+    const newSid = 'session-wr-new'
+    const now = Date.now()
+    const t = now - 60 * 60_000
+    writeMultiFrameSession(tmp, 'ws1', oldSid, [[
+      { type: 'turn/start', time: t - 9000, data: {} },
+      { type: 'user/message', time: t - 8000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '去查下这个视频' }] } },
+      {
+        type: 'todo/write',
+        time: t - 5000,
+        data: {
+          todos: [
+            { content: '读字幕', status: 'completed' },
+            { content: '核验画面细节', status: 'in_progress' },
+            { content: '整理结论汇报', status: 'pending' },
+          ],
+        },
+      },
+      { type: 'assistant/message', time: t - 1000, data: { usage: { inputTokens: 500000, cacheReadTokens: 0, outputTokens: 10 }, message: { source: { kind: 'model' }, content: [{ type: 'text', text: '[沉默]' }] } } },
+      { type: 'turn/end', time: t, data: {} },
+    ]])
+
+    const autonomyConfigPath = join(tmp, 'autonomy.json')
+    writeFileSync(autonomyConfigPath, JSON.stringify({ wakeSession: oldSid, wakeTitle: '小房间' }))
+
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url)
+      if (s.endsWith('/api/dsh-autonomy/state')) {
+        return new Response(JSON.stringify({ config: { wakeSession: oldSid, wakeTitle: '小房间' } }), { status: 200 })
+      }
+      if (s.endsWith('/api/dsh-autonomy/action')) {
+        const body = JSON.parse(opts.body || '{}')
+        if (body.type === 'create-wake-session') {
+          return new Response(JSON.stringify({ config: { wakeSession: newSid } }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      throw new Error(`unexpected fetch ${s}`)
+    }
+
+    const dataDir = join(tmp, 'data')
+    const h = createHarness({ sessionsRoot: tmp, autonomyConfigPath, dataDir, settings: { includeSystem: false } })
+    const res = await h.instance.scanAndRotate({ dryRun: false, manual: true, now })
+    assert.equal(res.rotated.length, 1)
+    assert.equal(res.rotated[0].hasSummary, true)
+
+    const handoff = JSON.parse(readFileSync(join(dataDir, 'workroom-handoff.json'), 'utf8'))
+    assert.match(handoff.summary, /上一会话未完成的 todo_write 待办/)
+    assert.match(handoff.summary, /- \[进行中\] 核验画面细节/)
+    assert.match(handoff.summary, /- \[待处理\] 整理结论汇报/)
+    assert.doesNotMatch(handoff.summary, /读字幕/)
+
+    const first = await h.dshListeners['agent/pre-step'](
+      { agent: { session: { id: newSid } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '继续' }] }] }),
+    )
+    assert.equal(first.messages.length, 2)
+    assert.equal(typeof first.messages[1].id, 'string')
+    assert.ok(first.messages[1].id.length > 0)
+    assert.match(first.messages[1].content[0].text, /核验画面细节/)
+  } finally {
+    globalThis.fetch = origFetch
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('chat rotation persists pending todos and injects once into the next session with message id', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sar-chat-todo-'))
+  try {
+    const oldSid = 'session-grp-old'
+    const newSid = 'session-grp-new'
+    const now = Date.now()
+    const t = now - 40 * 60_000
+    writeMultiFrameSession(tmp, 'ws1', oldSid, [[
+      { type: 'turn/start', time: t - 5000, data: {} },
+      {
+        type: 'todo/write',
+        time: t - 2000,
+        data: {
+          todos: [
+            { content: '确认登录态', status: 'in_progress' },
+            { content: '核验评论区', status: 'pending' },
+            { content: '已做完项', status: 'completed' },
+          ],
+        },
+      },
+      { type: 'assistant/message', time: t - 1000, data: { usage: { inputTokens: 600000, cacheReadTokens: 0, outputTokens: 10 } } },
+      { type: 'turn/end', time: t, data: {} },
+    ]])
+
+    const chats = { 'group:1034185861': { sessionId: oldSid, title: '剧透群' } }
+    const dataDir = join(tmp, 'data')
+    const h = createHarness({
+      sessionsRoot: tmp,
+      autonomyConfigPath: join(tmp, 'missing.json'),
+      dataDir,
+      chats,
+      settings: { includeWorkroom: false },
+    })
+
+    const res = await h.instance.scanAndRotate({ dryRun: false, manual: true, now })
+    assert.deepEqual(h.resetCalls, ['group:1034185861'])
+    assert.equal(res.rotated[0].pendingTodoCount, 2)
+    assert.match(h.sent[0].text, /含 2 条未完成待办/)
+
+    const store = JSON.parse(readFileSync(join(dataDir, 'chat-todo-handoffs.json'), 'utf8'))
+    assert.equal(store['group:1034185861'].fromSessionId, oldSid)
+    assert.equal(store['group:1034185861'].todos.length, 2)
+
+    const preStep = h.dshListeners['agent/pre-step']
+    // Old session never gets injected
+    const onOld = await preStep(
+      { agent: { session: { id: oldSid } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'u0', role: 'user', content: [{ type: 'text', text: 'hi' }] }] }),
+    )
+    assert.equal(onOld.messages.length, 1)
+
+    // Switch binding to new session: first turn injects once with valid id
+    chats['group:1034185861'].sessionId = newSid
+    const first = await preStep(
+      { agent: { session: { id: newSid } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '在吗' }] }] }),
+    )
+    assert.equal(first.messages.length, 2)
+    assert.equal(typeof first.messages[1].id, 'string')
+    assert.ok(first.messages[1].id.length > 0)
+    assert.equal(first.messages[1].source.kind, 'plugin:aurabot:chat-todo-handoff')
+    assert.match(first.messages[1].content[0].text, /确认登录态/)
+    assert.match(first.messages[1].content[0].text, /核验评论区/)
+    assert.doesNotMatch(first.messages[1].content[0].text, /已做完项/)
+
+    // Second turn does not inject again
+    const second = await preStep(
+      { agent: { session: { id: newSid } }, step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: '再来' }] }] }),
+    )
+    assert.equal(second.messages.length, 1)
+
+    const storeAfter = JSON.parse(readFileSync(join(dataDir, 'chat-todo-handoffs.json'), 'utf8'))
+    assert.equal(storeAfter['group:1034185861'].consumed, true)
+    assert.equal(storeAfter['group:1034185861'].consumedSessionId, newSid)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

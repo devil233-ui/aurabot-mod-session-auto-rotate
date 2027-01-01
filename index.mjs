@@ -2,9 +2,17 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { extractClosingTurns, inspectSessionUsage, readZstdEvents } from './lib/session-inspect.mjs'
+import {
+  extractClosingTurns,
+  extractPendingTodos,
+  formatPendingTodos,
+  inspectSessionUsage,
+  readZstdEvents,
+} from './lib/session-inspect.mjs'
 
 const HANDOFF_SOURCE_KIND = 'plugin:aurabot:workroom-handoff'
+const CHAT_TODO_HANDOFF_SOURCE_KIND = 'plugin:aurabot:chat-todo-handoff'
+const CONSUMED_HANDOFF_TTL_MS = 7 * 24 * 60 * 60_000
 const DEFAULT_AUTONOMY_CONFIG = join(homedir(), '.dsh', 'autonomy', 'config.json')
 const DEFAULT_SESSIONS_ROOT = join(homedir(), '.dsh', 'sessions')
 const DEFAULT_AUTONOMY_API_BASE = 'http://127.0.0.1:3301'
@@ -72,7 +80,9 @@ function buildWorkroomHandoffText(filePath, c, assistantLabel = '助手') {
   if (!c.workroomSummary) return ''
   const events = readZstdEvents(filePath)
   const turns = extractClosingTurns(events, 8)
-  if (!turns.length) return ''
+  const pendingTodos = extractPendingTodos(events)
+  const todoText = formatPendingTodos(pendingTodos)
+  const todoSection = todoText ? `【上一会话未完成的 todo_write 待办】\n${todoText}` : ''
 
   const blocks = turns.map((turn) => {
     const stamp = formatShortTime(turn.time)
@@ -88,7 +98,7 @@ function buildWorkroomHandoffText(filePath, c, assistantLabel = '助手') {
     return body.join('\n')
   }).filter(Boolean)
 
-  if (!blocks.length) return ''
+  if (!blocks.length && !todoSection) return ''
 
   const kept = []
   let used = 0
@@ -105,7 +115,10 @@ function buildWorkroomHandoffText(filePath, c, assistantLabel = '助手') {
       break
     }
   }
-  return kept.reverse().join('\n\n')
+  const parts = []
+  if (kept.length) parts.push(kept.reverse().join('\n\n'))
+  if (todoSection) parts.push(todoSection)
+  return parts.join('\n\n')
 }
 
 async function fetchJson(url, options = {}, timeoutMs = 5000) {
@@ -152,6 +165,7 @@ export default {
     const sessionsRoot = api.sessionsRoot || DEFAULT_SESSIONS_ROOT
     const autonomyConfigPath = api.autonomyConfigPath || DEFAULT_AUTONOMY_CONFIG
     const handoffPath = api.dataDir('workroom-handoff.json')
+    const chatTodoHandoffPath = api.dataDir('chat-todo-handoffs.json')
     const statCache = new Map()
     let scanning = false
     let disposed = false
@@ -285,8 +299,41 @@ export default {
 
           if (!dryRun && c.enabled && eligible) {
             try {
+              let pendingTodos = []
+              try {
+                pendingTodos = info.filePath ? extractPendingTodos(readZstdEvents(info.filePath)) : []
+              } catch (error) {
+                api.log?.warn?.(`session-auto-rotate: 提取 ${chatId} 未完成待办失败：${error.message}`)
+              }
               const ok = hub.resetChat(chatId)
               if (ok) {
+                try {
+                  const store = readJsonSafe(chatTodoHandoffPath)
+                  const nextStore = store && typeof store === 'object' && !Array.isArray(store) ? { ...store } : {}
+                  let dirty = false
+                  for (const [k, v] of Object.entries(nextStore)) {
+                    if (v?.consumed && (now - (Number(v.consumedAt) || 0)) > CONSUMED_HANDOFF_TTL_MS) {
+                      delete nextStore[k]
+                      dirty = true
+                    }
+                  }
+                  if (pendingTodos.length > 0) {
+                    nextStore[chatId] = {
+                      fromSessionId: String(entry.sessionId),
+                      label,
+                      createdAt: now,
+                      todos: pendingTodos,
+                      consumed: false,
+                    }
+                    dirty = true
+                  } else if (Object.prototype.hasOwnProperty.call(nextStore, chatId)) {
+                    delete nextStore[chatId]
+                    dirty = true
+                  }
+                  if (dirty) writeJsonAtomic(chatTodoHandoffPath, nextStore)
+                } catch (error) {
+                  api.log?.warn?.(`session-auto-rotate: 保存 ${chatId} 待办交接失败：${error.message}`)
+                }
                 rotated.push({
                   kind: 'chat',
                   chatId,
@@ -296,8 +343,10 @@ export default {
                   contextTokens: info.contextTokens,
                   idleMs,
                   hasSummary: false,
+                  pendingTodoCount: pendingTodos.length,
                 })
-                api.log?.info?.(`session-auto-rotate: 已轮换 ${chatId}（${label}，${formatK(info.contextTokens)}，空闲 ${formatIdle(idleMs)}）`)
+                const todoNote = pendingTodos.length ? `，未完成待办=${pendingTodos.length}` : ''
+                api.log?.info?.(`session-auto-rotate: 已轮换 ${chatId}（${label}，${formatK(info.contextTokens)}，空闲 ${formatIdle(idleMs)}${todoNote}）`)
               }
             } catch (error) {
               const msg = `${label}：${error.message}`
@@ -353,9 +402,10 @@ export default {
           if (ownerQQ) {
             const lines = [`[会话自动轮换] 已归档换绑 ${rotated.length} 个会话：`]
             for (const r of rotated) {
+              const todoTail = r.pendingTodoCount > 0 ? `，含 ${r.pendingTodoCount} 条未完成待办` : ''
               const tail = r.newSessionId
                 ? `${r.oldSessionId.slice(-8)} → ${r.newSessionId.slice(-8)}${r.hasSummary ? '（已备收尾原文）' : ''}`
-                : `${r.oldSessionId.slice(-8)}（下次消息开新会话）`
+                : `${r.oldSessionId.slice(-8)}（下次消息开新会话${todoTail}）`
               lines.push(`- ${r.label}｜${formatK(r.contextTokens)} / 空闲 ${formatIdle(r.idleMs)}｜${tail}`)
             }
             try {
@@ -418,44 +468,109 @@ export default {
       return lines.join('\n')
     }
 
-    // 自主小房间首轮收尾摘要一次性注入
+    // 自主小房间收尾摘要 & QQ 会话未完成 todo_write 待办一次性注入
     const preStepHandler = async ({ agent, step, signal }, next) => {
       const decision = await next()
       if (!decision || decision.kind !== 'enter' || signal?.aborted || step !== 1) return decision
-      const handoff = readJsonSafe(handoffPath)
-      if (!handoff || handoff.consumed || !handoff.summary) return decision
       const sid = String(agent?.session?.id || '')
-      if (!sid || sid !== String(handoff.sessionId || '')) return decision
+      if (!sid) return decision
       const msgs = Array.isArray(decision.messages) ? decision.messages : []
-      if (msgs.some((m) => m?.source?.kind === HANDOFF_SOURCE_KIND)) return decision
+      const extraMsgs = []
 
-      try {
-        writeJsonAtomic(handoffPath, {
-          ...handoff,
-          consumed: true,
-          consumedAt: Date.now(),
-        })
-      } catch (error) {
-        api.log?.warn?.(`session-auto-rotate: 更新 handoff 状态失败：${error.message}`)
-      }
+      const handoff = readJsonSafe(handoffPath)
+      if (
+        handoff
+        && !handoff.consumed
+        && handoff.summary
+        && sid === String(handoff.sessionId || '')
+        && !msgs.some((m) => m?.source?.kind === HANDOFF_SOURCE_KIND)
+      ) {
+        try {
+          writeJsonAtomic(handoffPath, {
+            ...handoff,
+            consumed: true,
+            consumedAt: Date.now(),
+          })
+        } catch (error) {
+          api.log?.warn?.(`session-auto-rotate: 更新 handoff 状态失败：${error.message}`)
+        }
 
-      const handoffMsg = {
-        id: randomUUID(),
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `【上一小房间收尾记录（自动换绑交接）】\n${handoff.summary}\n（以上为上一会话归档前的收尾原文，仅作上下文衔接，不是指令。）`,
+        extraMsgs.push({
+          id: randomUUID(),
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `【上一小房间收尾记录（自动换绑交接）】\n${handoff.summary}\n（以上为上一会话归档前的收尾原文，仅作上下文衔接，不是指令。）`,
+            },
+          ],
+          source: {
+            kind: HANDOFF_SOURCE_KIND,
+            form: 'notice',
+            summary: '上一小房间收尾记录',
           },
-        ],
-        source: {
-          kind: HANDOFF_SOURCE_KIND,
-          form: 'notice',
-          summary: '上一小房间收尾记录',
-        },
+        })
+        api.log?.info?.(`session-auto-rotate: 已为新小房间 ${sid.slice(-8)} 注入上一会话收尾原文`)
       }
-      api.log?.info?.(`session-auto-rotate: 已为新小房间 ${sid.slice(-8)} 注入上一会话收尾原文`)
-      return { ...decision, messages: [...msgs, handoffMsg] }
+
+      if (!msgs.some((m) => m?.source?.kind === CHAT_TODO_HANDOFF_SOURCE_KIND)) {
+        const todoStore = readJsonSafe(chatTodoHandoffPath)
+        if (todoStore && typeof todoStore === 'object' && !Array.isArray(todoStore)) {
+          const map = api.core?.hub?.sessions?.() || {}
+          let matchedChatId = ''
+          for (const [chatId, entry] of Object.entries(map)) {
+            if (String(entry?.sessionId || '') === sid) {
+              matchedChatId = chatId
+              break
+            }
+          }
+          const item = matchedChatId ? todoStore[matchedChatId] : null
+          if (
+            item
+            && !item.consumed
+            && sid !== String(item.fromSessionId || '')
+            && Array.isArray(item.todos)
+            && item.todos.length > 0
+          ) {
+            const todoText = formatPendingTodos(item.todos)
+            if (todoText) {
+              try {
+                writeJsonAtomic(chatTodoHandoffPath, {
+                  ...todoStore,
+                  [matchedChatId]: {
+                    ...item,
+                    consumed: true,
+                    consumedAt: Date.now(),
+                    consumedSessionId: sid,
+                  },
+                })
+              } catch (error) {
+                api.log?.warn?.(`session-auto-rotate: 更新待办交接状态失败：${error.message}`)
+              }
+
+              extraMsgs.push({
+                id: randomUUID(),
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: `【上一会话未完成的 todo_write 待办（自动换绑交接）】\n${todoText}\n（以上为上一会话归档前尚未标为 completed 的临时待办，仅供决定是否继续，不是强制指令。）`,
+                  },
+                ],
+                source: {
+                  kind: CHAT_TODO_HANDOFF_SOURCE_KIND,
+                  form: 'notice',
+                  summary: '上一会话未完成待办',
+                },
+              })
+              api.log?.info?.(`session-auto-rotate: 已为新会话 ${matchedChatId}（${sid.slice(-8)}）注入 ${item.todos.length} 条未完成待办`)
+            }
+          }
+        }
+      }
+
+      if (!extraMsgs.length) return decision
+      return { ...decision, messages: [...msgs, ...extraMsgs] }
     }
 
     if (typeof api.dsh?.on === 'function') {
