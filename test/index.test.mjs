@@ -284,6 +284,8 @@ test('workroom rotation creates session, syncs model, writes handoff, and inject
       async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: '在吗' }] }] }),
     )
     assert.equal(first.messages.length, 2)
+    assert.equal(typeof first.messages[1].id, 'string')
+    assert.ok(first.messages[1].id.length > 0)
     assert.equal(first.messages[1].source.kind, 'plugin:aurabot:workroom-handoff')
     assert.match(first.messages[1].content[0].text, /上一小房间收尾记录/)
     assert.match(first.messages[1].content[0].text, /继续整理插画草稿/)

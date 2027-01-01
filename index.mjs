@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -439,6 +440,7 @@ export default {
       }
 
       const handoffMsg = {
+        id: randomUUID(),
         role: 'user',
         content: [
           {
