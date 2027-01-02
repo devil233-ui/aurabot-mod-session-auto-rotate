@@ -6,6 +6,7 @@ import {
   extractClosingTurns,
   extractPendingTodos,
   formatPendingTodos,
+  hasRunningSubagent,
   inspectSessionUsage,
   readZstdEvents,
 } from './lib/session-inspect.mjs'
@@ -278,7 +279,8 @@ export default {
           const idleMs = info.exists ? Math.max(0, now - info.lastActivityAt) : 0
           const over = info.exists && info.contextTokens >= c.thresholdTokens
           const idleOk = info.exists && idleMs >= idleMsThreshold
-          const running = busyNow || info.isRunning
+          const subagentRunning = hasRunningSubagent(entry.sessionId, { sessionsRoot, now })
+          const running = busyNow || info.isRunning || subagentRunning
           const eligible = over && idleOk && !running
           const label = String(entry.title || chatId)
 
@@ -291,6 +293,7 @@ export default {
             contextTokens: info.contextTokens,
             idleMs,
             running,
+            subagentRunning,
             over,
             idleOk,
             eligible,
@@ -363,7 +366,8 @@ export default {
             const idleMs = info.exists ? Math.max(0, now - info.lastActivityAt) : 0
             const over = info.exists && info.contextTokens >= c.thresholdTokens
             const idleOk = info.exists && idleMs >= idleMsThreshold
-            const running = info.isRunning
+            const subagentRunning = hasRunningSubagent(target.sessionId, { sessionsRoot, now })
+            const running = info.isRunning || subagentRunning
             const eligible = over && idleOk && !running
 
             rows.push({
@@ -375,6 +379,7 @@ export default {
               contextTokens: info.contextTokens,
               idleMs,
               running,
+              subagentRunning,
               over,
               idleOk,
               eligible,

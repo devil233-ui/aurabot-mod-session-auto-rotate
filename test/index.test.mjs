@@ -1,3 +1,5 @@
+import { utimesSync } from 'node:fs'
+import { hasRunningSubagent } from '../lib/session-inspect.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -524,6 +526,49 @@ test('chat rotation persists pending todos and injects once into the next sessio
     const storeAfter = JSON.parse(readFileSync(join(dataDir, 'chat-todo-handoffs.json'), 'utf8'))
     assert.equal(storeAfter['group:1034185861'].consumed, true)
     assert.equal(storeAfter['group:1034185861'].consumedSessionId, newSid)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('hasRunningSubagent：45 分钟运行中子代理判忙，闭合后或非本父会话不误拦', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'rotate-subagent-test-'))
+  try {
+    const ws = join(tmp, '--root-test--')
+    const writeSub = (sid, lines, mtimeMs) => {
+      const dir = join(ws, sid)
+      mkdirSync(dir, { recursive: true })
+      const hdr = zstdCompressSync(Buffer.from(JSON.stringify(lines[0]) + '\n'))
+      const body = zstdCompressSync(Buffer.from(lines.slice(1).map((x) => JSON.stringify(x)).join('\n') + '\n'))
+      const file = join(dir, 'session.v4.jsonl.zstd')
+      writeFileSync(file, Buffer.concat([hdr, body]))
+      utimesSync(file, mtimeMs / 1000, mtimeMs / 1000)
+    }
+    const now = Date.now()
+    const t45 = now - 45 * 60_000
+
+    // Open subagent belonging to parent-a (45 min running -> must return true)
+    writeSub('sub-open-a', [
+      { type: 'session', version: 4, id: 'sub-open-a', origin: 'subagent', parentSession: 'parent-a' },
+      { seq: 1, time: t45, type: 'turn/start', data: { turn: 1 } },
+    ], t45)
+
+    // Closed subagent belonging to parent-b (must return false)
+    writeSub('sub-closed-b', [
+      { type: 'session', version: 4, id: 'sub-closed-b', origin: 'subagent', parentSession: 'parent-b' },
+      { seq: 1, time: t45, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: now - 5 * 60_000, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ], now - 5 * 60_000)
+
+    // Open subagent belonging to parent-c (must NOT affect parent-b)
+    writeSub('sub-open-c', [
+      { type: 'session', version: 4, id: 'sub-open-c', origin: 'subagent', parentSession: 'parent-c' },
+      { seq: 1, time: now - 60_000, type: 'turn/start', data: { turn: 1 } },
+    ], now - 60_000)
+
+    assert.equal(hasRunningSubagent('parent-a', { sessionsRoot: tmp, now }), true)
+    assert.equal(hasRunningSubagent('parent-b', { sessionsRoot: tmp, now }), false)
+    assert.equal(hasRunningSubagent('parent-none', { sessionsRoot: tmp, now }), false)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
